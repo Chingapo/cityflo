@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "cityflo-lateness": {
+      "command": "python",
+      "args": ["server/cityflo_server.py"]
+    }
+  }
+}

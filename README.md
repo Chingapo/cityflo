@@ -54,3 +54,7 @@ Applied in this order, every time:
 
 Rows with an invalid route or trip id are dropped and shown only as `(bad id)`, so free text in the file never reaches
 the agent.
+
+## Known limits
+
+- If a route appears more than once in `schedule_v2.csv`, the last row is used; earlier rows are ignored silently.

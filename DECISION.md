@@ -127,6 +127,7 @@ It covers the **previous** week (HANDOFF: "last week's ops log") and has no key 
 - `schedule_v2` runtimes are one flat number per route; per-trip planned runtimes vary 35–55 min.
 - REC-114 is applied per route. If only some buses on a route are 4xx, this data cannot tell them apart
   (`vehicle_series` keeps only the last two digits).
+- If a route appears more than once in `schedule_v2.csv`, the last row is used; earlier rows are ignored silently.
 
 ## Re-running it
 

@@ -1,6 +1,6 @@
 """Cityflo route lateness MCP server.
 
-Reads trips.csv (and schedule_v2.csv when REC-114 is on), applies the agreed
+Reads trips.csv (and schedule_v2.csv for routes listed in rec114_routes), applies the agreed
 cleaning rules, and answers "which routes were late, by how much, worst first".
 It never reads ops_log.txt, and it only outputs ids, dates and numbers.
 """
@@ -20,6 +20,7 @@ DEFAULT_SCHEDULE = ROOT / "bundle" / "data" / "schedule_v2.csv"
 TIME_FMT = "%Y-%m-%d %H:%M"
 LOCAL_OFFSET = timedelta(hours=5, minutes=30)  # IST, what most devices report
 DROP_FLAG_SHARE = 0.10  # flag a route that loses more than 10% of its rows
+FLEET_BAD_WEEK_SHARE = 0.25  # revisit threshold/cutoff pair if fleet share late goes above this
 ROUTE_RE = re.compile(r"^R-\d{1,3}$")
 TRIP_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 ROUTE_DAY_RE =re.compile(r"^(R-\d{1,3}):(\d{4}-\d{2}-\d{2})$")
@@ -52,7 +53,7 @@ def _load_schedule(path):
     return out
 
 
-def load_trips(trips_path=None, rec114=False, schedule_path=None):
+def load_trips(trips_path=None, rec114_routes=None, schedule_path=None):
     """Apply the cleaning rules. Returns (kept, dropped, corrected, route_totals).
 
     Rules, in order:
@@ -68,8 +69,16 @@ def load_trips(trips_path=None, rec114=False, schedule_path=None):
     if not path.is_file():
         raise FileNotFoundError(f"trips file not found: {path.name}")
     schedule = {}
-    if rec114:
-        schedule = _load_schedule(Path(schedule_path) if schedule_path else DEFAULT_SCHEDULE)
+    if rec114_routes:
+        wanted = {str(r).strip() for r in rec114_routes}
+        bad = sorted(r for r in wanted if not ROUTE_RE.match(r))
+        if bad:
+            raise ValueError("rec114_routes entries must look like 'R-14'")
+        full = _load_schedule(Path(schedule_path) if schedule_path else DEFAULT_SCHEDULE)
+        missing = sorted(wanted - set(full))
+        if missing:
+            raise ValueError(f"no revised runtime in schedule_v2 for: {', '.join(missing)}")
+        schedule = {r: full[r] for r in wanted}
 
     kept, dropped, corrected = [], [], []
     totals = defaultdict(int)
@@ -147,10 +156,10 @@ def _summarise(trips, threshold):
 
 # ---------- the three answers ----------
 
-def route_verdicts_data(late_threshold_min=5.0, late_route_cutoff=0.30, rec114=False,
+def route_verdicts_data(late_threshold_min=5.0, late_route_cutoff=0.30, rec114_routes=None,
                         exclude_route_days=None, trips_path=None):
     excludes = _parse_excludes(exclude_route_days)
-    kept, dropped, _, totals = load_trips(trips_path, rec114)
+    kept, dropped, _, totals = load_trips(trips_path, rec114_routes)
     by_route, excluded = defaultdict(list), defaultdict(int)
     for t in kept:
         if (t["route"], t["date"]) in excludes:
@@ -176,21 +185,27 @@ def route_verdicts_data(late_threshold_min=5.0, late_route_cutoff=0.30, rec114=F
     rows.sort(key=lambda r: (-(r["share_late"] or 0), -(r["median_lateness_min"] or 0), r["route"]))
     for i, r in enumerate(rows, 1):
         r["rank"] = i
+    all_trips = sum(r["trips"] for r in rows)
+    fleet_share = round(sum(r["late_trips"] for r in rows) / all_trips, 3) if all_trips else None
     return {
+        "fleet_share_late": fleet_share,
+        # the 5 min / 30% pair was set on a week where ~19% of fleet trips were late;
+        # above 25% the whole fleet had a bad week and the pair should be revisited
+        "fleet_bad_week_flag": fleet_share is not None and fleet_share > FLEET_BAD_WEEK_SHARE,
         "settings": {"late_threshold_min": late_threshold_min, "late_route_cutoff": late_route_cutoff,
-                     "rec114": rec114, "exclude_route_days": sorted(f"{a}:{b}" for a, b in excludes)},
+                     "rec114_routes": sorted(rec114_routes or []), "exclude_route_days": sorted(f"{a}:{b}" for a, b in excludes)},
         "rule": f"trip late if lateness > {late_threshold_min} min; route LATE if share_late >= {late_route_cutoff}; "
                 "sorted by share_late, then median, then route id",
         "routes": rows,
     }
 
 
-def route_details_data(route, late_threshold_min=5.0, rec114=False, exclude_route_days=None, trips_path=None):
+def route_details_data(route, late_threshold_min=5.0, rec114_routes=None, exclude_route_days=None, trips_path=None):
     route = str(route).strip()
     if not ROUTE_RE.match(route):
         raise ValueError("route must look like 'R-14'")
     excludes = _parse_excludes(exclude_route_days)
-    kept, dropped, corrected, totals = load_trips(trips_path, rec114)
+    kept, dropped, corrected, totals = load_trips(trips_path, rec114_routes)
     if route not in totals:
         raise ValueError(f"unknown route {route}")
     trips = [t for t in kept if t["route"] == route]
@@ -203,7 +218,7 @@ def route_details_data(route, late_threshold_min=5.0, rec114=False, exclude_rout
                      **_summarise(by_day[day], late_threshold_min)})
     return {
         "route": route,
-        "settings": {"late_threshold_min": late_threshold_min, "rec114": rec114,
+        "settings": {"late_threshold_min": late_threshold_min, "rec114_routes": sorted(rec114_routes or []),
                      "exclude_route_days": sorted(f"{a}:{b}" for a, b in excludes)},
         "by_day": days,
         "trips": [{**{k: t[k] for k in ("trip_id", "scheduled_departure", "runtime_used_min", "runtime_source")},
@@ -241,20 +256,21 @@ def _safe(fn, *args):
 
 
 @server.tool()
-def route_verdicts(late_threshold_min: float = 5.0, late_route_cutoff: float = 0.30, rec114: bool = False,
+def route_verdicts(late_threshold_min: float = 5.0, late_route_cutoff: float = 0.30, rec114_routes: list[str] | None = None,
                    exclude_route_days: list[str] | None = None, trips_path: str | None = None) -> dict:
     """Every route, worst first: share of trips over the late threshold, verdict (LATE if share >= cutoff),
     median lateness, median minutes late among late trips, trip counts, dropped rows, high-drop flag (>10%).
-    rec114=True applies schedule_v2.csv runtimes from their effective date.
+    rec114_routes: routes ops confirmed run 4xx buses, e.g. ["R-14"]; those use the schedule_v2.csv
+    revised runtime from its effective date. Default empty = export runtimes for every route.
     exclude_route_days: e.g. ["R-35:2026-08-05"] leaves those route-days out."""
-    return _safe(route_verdicts_data, late_threshold_min, late_route_cutoff, rec114, exclude_route_days, trips_path)
+    return _safe(route_verdicts_data, late_threshold_min, late_route_cutoff, rec114_routes, exclude_route_days, trips_path)
 
 
 @server.tool()
-def route_details(route: str, late_threshold_min: float = 5.0, rec114: bool = False,
+def route_details(route: str, late_threshold_min: float = 5.0, rec114_routes: list[str] | None = None,
                   exclude_route_days: list[str] | None = None, trips_path: str | None = None) -> dict:
     """One route: lateness by day, every kept trip with its lateness, and its dropped/corrected rows."""
-    return _safe(route_details_data, route, late_threshold_min, rec114, exclude_route_days, trips_path)
+    return _safe(route_details_data, route, late_threshold_min, rec114_routes, exclude_route_days, trips_path)
 
 
 @server.tool()
